@@ -204,7 +204,12 @@ final class Storage {
 	}
 
 	/**
-	 * Get all RSVP responses for the post.
+	 * Get all RSVP responses for the current event post.
+	 *
+	 * Responses that cannot be resolved, such as those whose provider is no longer
+	 * registered, are omitted. This list is not paginated, so nothing depends on its
+	 * length matching a comment count. Paginated callers must not build their pages
+	 * from this method (see `List_Table::get_rsvps()`).
 	 *
 	 * @since 0.35.0
 	 *
@@ -234,7 +239,13 @@ final class Storage {
 	/**
 	 * Build an RSVP state from a WP_Comment.
 	 *
+	 * Returns null for a comment that is not a resolvable RSVP: the wrong comment type,
+	 * an orphaned provider, or an identifier that no longer validates. Callers that list
+	 * rows must treat null as "show the row without the enrichment", never as "skip it".
+	 *
 	 * @since 0.35.0
+	 * @since TBD Public, so readers outside the per-event storage (the RSVPs admin table)
+	 *            can hydrate a comment they already hold.
 	 *
 	 * @param WP_Comment    $comment  The RSVP comment.
 	 * @param Identity|null $identity Optional. The RSVP's identity when already resolved.
@@ -242,7 +253,7 @@ final class Storage {
 	 *
 	 * @return State|null The hydrated state, or null when the comment is not a resolvable RSVP.
 	 */
-	private function hydrate(
+	public function hydrate(
 		WP_Comment $comment,
 		?Identity $identity = null,
 		?Provider $provider = null
@@ -338,10 +349,16 @@ final class Storage {
 	/**
 	 * Get the identity provider for an RSVP response.
 	 *
-	 * Falls back to the user or email provider when the comment carries no
-	 * provider term, so RSVPs saved before provider terms existed still resolve.
+	 * A stamped provider term is authoritative. When it names a provider that is not
+	 * registered (for example because its plugin is inactive or was uninstalled with the
+	 * RSVPs kept), the response is orphaned and no provider is returned. It is never
+	 * re-attributed to the user or email provider.
+	 *
+	 * Only a comment with no provider term at all falls back to the user or email
+	 * provider, so RSVPs saved before provider terms existed still resolve.
 	 *
 	 * @since 0.35.0
+	 * @since TBD An unregistered stamped provider no longer falls back to user or email.
 	 *
 	 * @param WP_Comment $comment The WordPress comment that stores the RSVP response.
 	 *
@@ -351,11 +368,13 @@ final class Storage {
 		$comment_id    = intval( $comment->comment_ID );
 		$provider_slug = $this->get_value_from_object_terms( $comment_id, Provider::TAXONOMY );
 
-		if ( $provider_slug && Provider_Registry::get_instance()->is_registered( $provider_slug ) ) {
-			return Provider_Registry::get_instance()->get( $provider_slug );
+		if ( $provider_slug ) {
+			return Provider_Registry::get_instance()->is_registered( $provider_slug )
+				? Provider_Registry::get_instance()->get( $provider_slug )
+				: null;
 		}
 
-		// Fallbacks.
+		// Fallbacks for rows saved before provider terms existed.
 		if ( $comment->user_id > 0 ) {
 			return Provider_Registry::get_instance()->get( User::get_slug() );
 		}

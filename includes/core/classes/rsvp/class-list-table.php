@@ -11,18 +11,15 @@
 
 namespace GatherPress\Core\Rsvp;
 
-use GatherPress\Core\Rsvp\Response\Provider\Email;
-use GatherPress\Core\Rsvp\Response\Provider\User;
-use GatherPress\Core\Rsvp\Response\Provider_Registry;
-
 // Exit if accessed directly.
-defined( 'ABSPATH' ) || exit; // @codeCoverageIgnore
+defined( 'ABSPATH' ) || exit; // @codeCoverageIgnore3
 
 use GatherPress\Core\Event;
 use GatherPress\Core\Utility;
-use GatherPress\Core\Rsvp\Response\Provider\Base as Provider;
 use GatherPress\Core\Rsvp;
 use GatherPress\Core\Rsvp\Flag\Check_In_Registry;
+use GatherPress\Core\Rsvp\Response\Provider\Base as Base_Provider;
+use GatherPress\Core\Rsvp\Response\State;
 use GatherPress\Core\Rsvp\Response\Status;
 use WP_List_Table;
 
@@ -503,9 +500,12 @@ final class List_Table extends WP_List_Table {
 	 * - Custom ordering and sorting
 	 *
 	 * The method transforms comment objects into arrays and adds additional data
-	 * like event titles for display purposes.
+	 * like event titles for display purposes, plus the hydrated RSVP `State` under
+	 * the `state` key. The state is `null` for a comment that cannot be resolved
+	 * (e.g. an invalid email), so the row stays listed and moderatable.
 	 *
 	 * @since 0.34.0
+	 * @since TBD Each row carries its hydrated RSVP `State` under the `state` key.
 	 *
 	 * @param ?int $per_page    Optional. Number of items per page. Default null (uses DEFAULT_PER_PAGE).
 	 * @param int  $page_number Optional. Current page number. Default 1.
@@ -588,8 +588,10 @@ final class List_Table extends WP_List_Table {
 
 		return array_map(
 			static function ( $item ): array {
+				$post_id                   = (int) $item->comment_post_ID;
 				$item_array                = (array) $item;
-				$item_array['event_title'] = get_the_title( (int) $item->comment_post_ID );
+				$item_array['event_title'] = get_the_title( $post_id );
+				$item_array['state']       = ( new Storage( $post_id ) )->hydrate( $item );
 
 				return $item_array;
 			},
@@ -732,21 +734,24 @@ final class List_Table extends WP_List_Table {
 				);
 				break;
 			case 'type':
-				$terms = wp_get_object_terms( $comment_id, Provider::TAXONOMY );
+				$state = $this->get_state_for_item( $item );
 
-				// Prefer the authoritative provider term when present, but
-				// fall back to inferring the provider from the comment so
-				// the column is correct for rows that never carried the
-				// term - the open/email front-end form doesn't stamp it,
-				// and RSVPs saved before the term existed predate it.
-				// An unregistered taxonomy yields WP_Error rather than a term list.
-				if ( is_wp_error( $terms ) || empty( $terms ) ) {
-					$provider = $this->infer_provider_from_item( $item );
-					$output   = $provider ? $provider::get_label() : '';
-				} else {
-					$provider = Provider_Registry::get_instance()->get( $terms[0]->slug );
-					$output   = $provider ? $provider::get_label() : '-';
+				if ( $state ) {
+					$output = $state->provider::get_label();
+					break;
 				}
+
+				// No resolvable provider. If a provider term is still stamped on the row, its
+				// plugin is likely inactive or was uninstalled with the RSVPs kept: say so
+				// rather than hiding the problem behind a dash.
+				$terms  = wp_get_object_terms( $comment_id, Base_Provider::TAXONOMY );
+				$output = ! is_wp_error( $terms ) && ! empty( $terms )
+					? sprintf(
+						/* translators: %s: name of the provider the RSVP was stored with. */
+						__( '%s (unavailable)', 'gatherpress' ),
+						$terms[0]->name
+					)
+					: '-';
 				break;
 			default:
 				// Default assignment already covers this arm.
@@ -754,35 +759,6 @@ final class List_Table extends WP_List_Table {
 		}
 
 		return $output;
-	}
-
-	/**
-	 * Infer the RSVP provider from a row when no provider term is stamped.
-	 *
-	 * Mirrors the fallback in {@see \GatherPress\Core\Rsvp\Storage}: a real
-	 * user id maps to the user provider, a valid author email to the email
-	 * provider. Covers RSVPs written by paths that don't stamp the provider
-	 * term (the open/email front-end form) and rows saved before the term
-	 * existed.
-	 *
-	 * @since 0.35.0
-	 *
-	 * @param array<string, mixed> $item Row data (a comment cast to an array).
-	 *
-	 * @return Provider|null The inferred provider, or null when none applies.
-	 */
-	private function infer_provider_from_item( array $item ): ?Provider {
-		$registry = Provider_Registry::get_instance();
-
-		if ( ! empty( $item['user_id'] ) && (int) $item['user_id'] > 0 ) {
-			return $registry->get( User::get_slug() );
-		}
-
-		if ( ! empty( $item['comment_author_email'] ) && is_email( (string) $item['comment_author_email'] ) ) {
-			return $registry->get( Email::get_slug() );
-		}
-
-		return null;
 	}
 
 	/**
@@ -821,25 +797,55 @@ final class List_Table extends WP_List_Table {
 	}
 
 	/**
+	 * Gets the hydrated RSVP state of a row.
+	 *
+	 * The state is attached to each row by get_rsvps(). It is null for a row
+	 * that could not be resolved, which callers must treat as a valid case:
+	 * such rows still have to be listed so they can be moderated or deleted.
+	 *
+	 * @since TBD
+	 *
+	 * @param array<string, mixed> $item RSVP comment data.
+	 *
+	 * @return State|null The row's state, or null when it could not be resolved.
+	 */
+	protected function get_state_for_item( array $item ): ?State {
+		$state = $item['state'] ?? null;
+
+		return $state instanceof State ? $state : null;
+	}
+
+	/**
 	 * Resolves the display name for an RSVP entry.
 	 *
-	 * Registered users are shown by their display name; open (account-less)
-	 * RSVPs — and stale user IDs whose account was deleted — fall back to the
-	 * submitted author name. Mirrors the resolution used when rendering the
-	 * Attendee column, and always returns a non-empty name so the checkbox
-	 * label never renders as a bare "Select ".
+	 * Asks the row's provider first, so remote responders such as ActivityPub
+	 * actors are named by their profile. Registered users then fall back to their
+	 * display name, and open (account-less) RSVPs to the submitted author name.
+	 * Always returns a non-empty name so the checkbox label never renders as a
+	 * bare "Select ".
 	 *
 	 * @since 0.35.0
+	 * @since 0.36.0 Asks the provider for the name first.
 	 *
 	 * @param array<string, mixed> $item RSVP comment data.
 	 *
 	 * @return string The attendee's display name.
 	 */
 	protected function get_attendee_name( array $item ): string {
+		$state = $this->get_state_for_item( $item );
+
+		if ( $state ) {
+			$name = trim( $state->provider->get_display_name( $state->data->identity ) );
+
+			if ( '' !== $name ) {
+				return $name;
+			}
+		}
+
 		$username = (string) ( $item['comment_author'] ?? '' );
 
 		if ( ! empty( $item['user_id'] ) ) {
-			$user = get_userdata( $item['user_id'] );
+			$user = get_userdata( (int) $item['user_id'] );
 
 			if ( $user && '' !== trim( (string) $user->display_name ) ) {
 				$username = $user->display_name;
@@ -858,10 +864,13 @@ final class List_Table extends WP_List_Table {
 	 *
 	 * Generates the HTML content for the attendee column in the RSVP management table,
 	 * including attendee information and action links (approve, unapprove, spam, not spam, delete).
+	 * Name, avatar and profile link come from the row's RSVP provider, so responders without a
+	 * WordPress account, such as ActivityPub actors, are shown properly.
 	 * The method creates different action links based on the current status of the RSVP comment
 	 * and handles security by creating nonces for each action.
 	 *
 	 * @since 0.34.0
+	 * @since 0.36.0 Name, avatar and profile URL are resolved through the RSVP provider.
 	 *
 	 * @param array<string, mixed> $item RSVP comment data for the RSVP entry.
 	 *
@@ -928,13 +937,21 @@ final class List_Table extends WP_List_Table {
 			}
 		}
 
-		$username = $item['comment_author'];
-		$email    = $item['comment_author_email'];
+		$state       = $this->get_state_for_item( $item );
+		$avatar_url  = null;
+		$profile_url = null;
+
+		if ( $state ) {
+			$avatar_url  = $state->provider->get_avatar_url( $state->data->identity );
+			$profile_url = $state->provider->get_url( $state->data->identity );
+		}
+
+		$username = $this->get_attendee_name( $item );
+		$email    = (string) ( $item['comment_author_email'] ?? '' );
 
 		if ( ! empty( $item['user_id'] ) ) {
-			$user     = get_userdata( $item['user_id'] );
-			$username = $user->display_name ?? __( 'Unknown', 'gatherpress' );
-			$email    = $user->user_email ?? '';
+			$user  = get_userdata( (int) $item['user_id'] );
+			$email = $user ? (string) $user->user_email : '';
 		}
 
 		$ip_search_url = add_query_arg(
@@ -952,6 +969,9 @@ final class List_Table extends WP_List_Table {
 				'comment'       => $item,
 				'username'      => $username,
 				'email'         => $email,
+				'avatar_url'    => $avatar_url,
+				'profile_url'   => $profile_url,
+				'provider'      => $state ? $state->provider::get_label() : '',
 				'ip_search_url' => $ip_search_url,
 			),
 			false
